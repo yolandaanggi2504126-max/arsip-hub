@@ -1,14 +1,23 @@
 import {initializeApp} from 'firebase/app';
-import {getAuth, signInAnonymously} from 'firebase/auth';
+import {
+  getAuth,
+  GoogleAuthProvider,
+  onAuthStateChanged,
+  signInWithPopup,
+  signOut,
+  type User,
+} from 'firebase/auth';
 import {doc, getDocFromServer, getFirestore} from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
 export const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
+export const googleProvider = new GoogleAuthProvider();
+googleProvider.setCustomParameters({prompt: 'select_account'});
 
 export const FIREBASE_PROJECT_ID = firebaseConfig.projectId;
-export const FIREBASE_AUTH_PROVIDERS_URL = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/authentication/providers`;
+export const FIREBASE_AUTH_SETTINGS_URL = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/authentication/settings`;
 
 export const OperationType = {
   CREATE: 'create',
@@ -81,48 +90,55 @@ export async function testConnection(): Promise<boolean> {
   }
 }
 
-export interface FirebaseSessionResult {
-  ready: boolean;
-  needsProviderEnable: boolean;
-  uid: string | null;
+export interface GoogleLoginResult {
+  ok: boolean;
+  user?: User;
+  error?: string;
+  unauthorizedDomain?: boolean;
 }
 
-export async function ensureFirebaseAuthSession(): Promise<FirebaseSessionResult> {
-  if (auth.currentUser) {
-    await testConnection();
-    return {
-      ready: true,
-      needsProviderEnable: false,
-      uid: auth.currentUser.uid,
-    };
-  }
+export async function signInWithGooglePopup(): Promise<GoogleLoginResult> {
   try {
-    const cred = await signInAnonymously(auth);
+    const cred = await signInWithPopup(auth, googleProvider);
     await testConnection();
-    return {
-      ready: true,
-      needsProviderEnable: false,
-      uid: cred.user.uid,
-    };
+    return {ok: true, user: cred.user};
   } catch (err: unknown) {
     const code =
       typeof err === 'object' && err !== null && 'code' in err
         ? String((err as {code?: string}).code)
         : '';
-    if (
-      code === 'auth/operation-not-allowed' ||
-      code === 'auth/admin-restricted-operation'
-    ) {
+    if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
       return {
-        ready: false,
-        needsProviderEnable: true,
-        uid: null,
+        ok: false,
+        error: 'Jendela login Google ditutup sebelum selesai.',
+      };
+    }
+    if (code === 'auth/popup-blocked') {
+      return {
+        ok: false,
+        error: 'Browser memblokir jendela login Google. Izinkan pop-up untuk situs ini lalu coba lagi.',
+      };
+    }
+    if (code === 'auth/unauthorized-domain') {
+      return {
+        ok: false,
+        unauthorizedDomain: true,
+        error: `Domain situs ini (${window.location.hostname}) belum masuk daftar Authorized domains di Firebase Authentication.`,
       };
     }
     return {
-      ready: false,
-      needsProviderEnable: false,
-      uid: null,
+      ok: false,
+      error: 'Gagal masuk dengan akun Google. Silakan coba lagi.',
     };
   }
 }
+
+export async function signOutFirebase(): Promise<void> {
+  try {
+    await signOut(auth);
+  } catch {
+    // Ignore sign-out errors
+  }
+}
+
+export {onAuthStateChanged};

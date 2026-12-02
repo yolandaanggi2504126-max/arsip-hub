@@ -2,6 +2,7 @@ import React, {useEffect, useState} from 'react';
 import {
   Archive,
   ArrowRight,
+  CheckCircle2,
   Eye,
   EyeOff,
   FileCheck2,
@@ -9,12 +10,22 @@ import {
   ShieldCheck,
   UserCheck,
 } from 'lucide-react';
-import {ensureFirebaseAuthSession} from '../firebase';
+import {
+  auth,
+  FIREBASE_AUTH_SETTINGS_URL,
+  onAuthStateChanged,
+  signInWithGooglePopup,
+  signOutFirebase,
+} from '../firebase';
 import {fetchRoleAccountsFromFirestore} from '../services/firestoreSync';
 import {
   authenticateStandalone,
+  BUILTIN_ROLE_PROFILES,
   fetchApiJsonSafe,
   getStandaloneRoleSummaries,
+  normalizeRoleUsername,
+  saveSelectedRoleUsername,
+  saveVerifiedRoleSession,
   type StandaloneCredentialRecord,
 } from '../services/standaloneAuth';
 import type {AuthUser, RoleAccountSummary} from '../types';
@@ -37,6 +48,27 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({onLoginSuccess}) => {
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const [needsAuthorizedDomain, setNeedsAuthorizedDomain] = useState(false);
+  const [googleUserLabel, setGoogleUserLabel] = useState<string | null>(() => {
+    const u = auth.currentUser;
+    if (u && !u.isAnonymous && u.emailVerified) {
+      return u.email || u.displayName || 'Akun Google terhubung';
+    }
+    return null;
+  });
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (fbUser) => {
+      if (fbUser && !fbUser.isAnonymous && fbUser.emailVerified) {
+        setGoogleUserLabel(
+          fbUser.email || fbUser.displayName || 'Akun Google terhubung',
+        );
+      } else {
+        setGoogleUserLabel(null);
+      }
+    });
+    return () => unsub();
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -57,8 +89,38 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({onLoginSuccess}) => {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
+    setNeedsAuthorizedDomain(false);
     setLoading(true);
+
     try {
+      // Trigger Google sign-in popup immediately (before any await) if not yet signed in,
+      // so browsers never treat the popup as blocked while still enforcing the role password.
+      const existingGoogleUser =
+        auth.currentUser &&
+        !auth.currentUser.isAnonymous &&
+        auth.currentUser.emailVerified
+          ? auth.currentUser
+          : null;
+
+      let verifiedGoogleUser = existingGoogleUser;
+      if (!verifiedGoogleUser) {
+        const gRes = await signInWithGooglePopup();
+        if (!gRes.ok || !gRes.user) {
+          setErrorMsg(
+            gRes.error ||
+              'Login Google diperlukan agar data surat tersimpan di cloud.',
+          );
+          setNeedsAuthorizedDomain(Boolean(gRes.unauthorizedDomain));
+          setLoading(false);
+          return;
+        }
+        verifiedGoogleUser = gRes.user;
+      }
+
+      const normalized = normalizeRoleUsername(username);
+      saveSelectedRoleUsername(normalized);
+
+      // 1. Check Express server auth if available
       const apiRes = await fetchApiJsonSafe('/api/auth/login', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
@@ -70,12 +132,13 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({onLoginSuccess}) => {
           setErrorMsg(
             String(
               apiRes.data.error ||
-                'Gagal masuk. Periksa akun dan kata sandi.',
+                'Nama akun atau kata sandi peran tidak sesuai.',
             ),
           );
           setLoading(false);
           return;
         }
+        saveVerifiedRoleSession(normalized);
         onLoginSuccess(
           String(apiRes.data.token),
           apiRes.data.user as AuthUser,
@@ -83,23 +146,19 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({onLoginSuccess}) => {
         return;
       }
 
-      // Static / Serverless Hosting Mode (Firebase Hosting, Vercel, Netlify)
-      const fbSession = await ensureFirebaseAuthSession();
-      let cloudAccounts: StandaloneCredentialRecord[] = [];
-      if (fbSession.ready) {
-        const docs = await fetchRoleAccountsFromFirestore();
-        cloudAccounts = docs.map((d) => ({
-          id: `usr-${d.role}`,
-          username: d.username,
-          displayName: d.displayName,
-          role: d.role,
-          roleLabel: d.roleLabel,
-          unit: d.unit,
-          passwordSalt: d.passwordSalt,
-          passwordHash: d.passwordHash,
-          hasCustomPassword: d.hasCustomPassword,
-        }));
-      }
+      // 2. Standalone / Static mode: verify role password against Firestore + local defaults
+      const docs = await fetchRoleAccountsFromFirestore();
+      const cloudAccounts: StandaloneCredentialRecord[] = docs.map((d) => ({
+        id: `usr-${d.role}`,
+        username: d.username,
+        displayName: d.displayName,
+        role: d.role,
+        roleLabel: d.roleLabel,
+        unit: d.unit,
+        passwordSalt: d.passwordSalt,
+        passwordHash: d.passwordHash,
+        hasCustomPassword: d.hasCustomPassword,
+      }));
 
       const authResult = await authenticateStandalone(
         username,
@@ -111,7 +170,15 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({onLoginSuccess}) => {
         setLoading(false);
         return;
       }
-      onLoginSuccess(authResult.token, authResult.user);
+
+      saveVerifiedRoleSession(authResult.user.username);
+      onLoginSuccess(`google-${verifiedGoogleUser.uid}`, {
+        ...authResult.user,
+        displayName:
+          verifiedGoogleUser.displayName ||
+          verifiedGoogleUser.email ||
+          authResult.user.displayName,
+      });
     } catch {
       setErrorMsg('Gagal memverifikasi akun. Silakan coba lagi.');
     } finally {
@@ -122,40 +189,14 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({onLoginSuccess}) => {
   const roleList: RoleAccountSummary[] =
     roles.length > 0
       ? roles
-      : [
-          {
-            username: 'sekretaris1',
-            role: 'sekretaris',
-            roleLabel: 'Sekretaris',
-            displayName: 'Sekretaris Tata Usaha',
-            unit: 'Persuratan',
-            hasCustomPassword: false,
-          },
-          {
-            username: 'pimpinan1',
-            role: 'pimpinan',
-            roleLabel: 'Pimpinan',
-            displayName: 'Pimpinan Instansi',
-            unit: 'Direktorat',
-            hasCustomPassword: false,
-          },
-          {
-            username: 'pengolah1',
-            role: 'pengolah',
-            roleLabel: 'Pengolah',
-            displayName: 'Staf Unit Pengolah',
-            unit: 'Operasional',
-            hasCustomPassword: false,
-          },
-          {
-            username: 'arsiparis1',
-            role: 'arsiparis',
-            roleLabel: 'Arsiparis',
-            displayName: 'Arsiparis Muda',
-            unit: 'Kearsipan',
-            hasCustomPassword: false,
-          },
-        ];
+      : BUILTIN_ROLE_PROFILES.map((p) => ({
+          username: p.username,
+          role: p.role,
+          roleLabel: p.roleLabel,
+          displayName: p.displayName,
+          unit: p.unit,
+          hasCustomPassword: false,
+        }));
 
   const normalizedInput = username.trim().toLowerCase().replace(/\s+/g, '');
 
@@ -181,7 +222,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({onLoginSuccess}) => {
               Kelola surat masuk, disposisi, dan jadwal retensi dalam satu ruang kerja.
             </h1>
             <p className="text-sm sm:text-base text-slate-300 leading-relaxed">
-              Setiap unggahan dokumen tersimpan terpusat di server sehingga pratinjau lampiran, pembaruan disposisi, dan penyusutan arsip langsung sinkron di seluruh perangkat.
+              Setiap unggahan dokumen tersimpan langsung di cloud sehingga pratinjau lampiran, pembaruan disposisi, dan penyusutan arsip otomatis sinkron di seluruh perangkat.
             </p>
           </div>
         </div>
@@ -199,9 +240,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({onLoginSuccess}) => {
           <div className="flex items-start gap-3.5">
             <ShieldCheck className="w-4 h-4 text-blue-400 mt-1 shrink-0" />
             <div className="space-y-1">
-              <p className="font-semibold text-white">Akses 4 Peran Terpisah</p>
+              <p className="font-semibold text-white">Sandi Peran + Google Cloud</p>
               <p className="text-xs text-slate-400 leading-relaxed">
-                Masuk langsung menggunakan akun peran dan sandi masing-masing.
+                Verifikasi kata sandi peran sekaligus tersambung otomatis ke akun Google Anda.
               </p>
             </div>
           </div>
@@ -216,9 +257,28 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({onLoginSuccess}) => {
               Masuk ke Akun Peran
             </h2>
             <p className="text-sm text-slate-500 leading-relaxed">
-              Pilih peran akses di bawah atau ketik nama akun dan kata sandi Anda.
+              Pilih peran akses, masukkan kata sandi peran, dan akun Google akan terhubung otomatis untuk sinkronisasi lintas perangkat.
             </p>
           </div>
+
+          {googleUserLabel && (
+            <div className="flex items-center justify-between gap-3 px-4 py-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                <span className="truncate">
+                  Google terhubung otomatis:{' '}
+                  <strong className="font-semibold">{googleUserLabel}</strong>
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => signOutFirebase()}
+                className="text-emerald-800 hover:text-emerald-950 font-semibold underline shrink-0"
+              >
+                Ganti Google
+              </button>
+            </div>
+          )}
 
           {/* Role Quick Selector Grid */}
           <div className="space-y-3">
@@ -234,6 +294,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({onLoginSuccess}) => {
                     type="button"
                     onClick={() => {
                       setUsername(item.username);
+                      saveSelectedRoleUsername(item.username);
                       setErrorMsg('');
                     }}
                     className={`text-left p-4 rounded-xl border transition-colors space-y-1.5 ${
@@ -319,9 +380,19 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({onLoginSuccess}) => {
             {errorMsg && (
               <div
                 role="alert"
-                className="p-3.5 rounded-lg bg-red-50 border border-red-200 text-xs font-medium text-red-700 leading-relaxed"
+                className="p-3.5 rounded-lg bg-red-50 border border-red-200 text-xs font-medium text-red-700 leading-relaxed space-y-2.5"
               >
-                {errorMsg}
+                <p>{errorMsg}</p>
+                {needsAuthorizedDomain && (
+                  <a
+                    href={FIREBASE_AUTH_SETTINGS_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center px-3 py-1.5 rounded-lg bg-red-700 text-white font-semibold hover:bg-red-800"
+                  >
+                    Tambahkan Domain di Firebase Settings
+                  </a>
+                )}
               </div>
             )}
 
@@ -330,14 +401,16 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({onLoginSuccess}) => {
               disabled={loading}
               className="w-full flex items-center justify-center gap-2 py-3 px-5 bg-blue-700 hover:bg-blue-800 disabled:bg-blue-400 text-white text-sm font-semibold rounded-lg transition-colors whitespace-nowrap"
             >
-              <span>{loading ? 'Memverifikasi...' : 'Masuk ke Workspace'}</span>
+              <span>
+                {loading
+                  ? 'Memverifikasi Sandi & Google...'
+                  : googleUserLabel
+                    ? 'Masuk ke Workspace'
+                    : 'Masuk dengan Sandi & Google'}
+              </span>
               <ArrowRight className="w-4 h-4" />
             </button>
           </form>
-
-          <p className="pt-4 border-t border-slate-200 text-xs text-slate-500 leading-relaxed">
-            Gunakan akun peran masing-masing (<span className="font-mono text-slate-700">sekretaris1</span>, <span className="font-mono text-slate-700">pimpinan1</span>, <span className="font-mono text-slate-700">pengolah1</span>, <span className="font-mono text-slate-700">arsiparis1</span>). Kata sandi dapat diubah kapan saja setelah masuk melalui menu Ubah Sandi.
-          </p>
         </div>
       </main>
     </div>

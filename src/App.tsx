@@ -26,8 +26,8 @@ import {LetterFormModal} from './components/LetterFormModal';
 import {LoginScreen} from './components/LoginScreen';
 import {PasswordManagerModal} from './components/PasswordManagerModal';
 import {
-  ensureFirebaseAuthSession,
-  FIREBASE_AUTH_PROVIDERS_URL,
+  auth,
+  onAuthStateChanged,
 } from './firebase';
 import {
   deleteLetterFromFirestore,
@@ -37,8 +37,10 @@ import {
 } from './services/firestoreSync';
 import {buildStandaloneSeedLetters} from './services/localPdf';
 import {
+  clearVerifiedRoleSession,
   deleteSessionAttachment,
   fetchApiJsonSafe,
+  getVerifiedRoleSession,
   isStandaloneToken,
   loadLocalFallbackLetters,
   saveLocalFallbackLetters,
@@ -101,8 +103,7 @@ export default function App() {
   const [passwordModalOpen, setPasswordModalOpen] = useState(false);
 
   const [cloudReady, setCloudReady] = useState(false);
-  const [cloudNeedsEnable, setCloudNeedsEnable] = useState(false);
-  const [cloudBannerDismissed, setCloudBannerDismissed] = useState(false);
+  const [authChecking, setAuthChecking] = useState(true);
 
   const [toast, setToast] = useState<{type: 'ok' | 'err'; text: string} | null>(
     null,
@@ -193,8 +194,7 @@ export default function App() {
 
   const initCloudSync = useCallback(
     async (authToken: string) => {
-      const status = await ensureFirebaseAuthSession();
-      if (status.ready) {
+      if (auth.currentUser) {
         if (isStandaloneToken(authToken)) {
           await seedStandaloneCloudIfEmpty(buildStandaloneSeedLetters());
         } else {
@@ -204,10 +204,8 @@ export default function App() {
           }
         }
         setCloudReady(true);
-        setCloudNeedsEnable(false);
-      } else if (status.needsProviderEnable) {
+      } else {
         setCloudReady(false);
-        setCloudNeedsEnable(true);
         if (isStandaloneToken(authToken)) {
           loadStandaloneFallbackLetters();
         }
@@ -216,19 +214,54 @@ export default function App() {
     [fetchLetters, loadStandaloneFallbackLetters],
   );
 
-  const handleLoginSuccess = (newToken: string, user: AuthUser) => {
-    setToken(newToken);
-    setCurrentUser(user);
-    if (user.role === 'arsiparis') {
-      setActiveView('arsiparis');
-    } else if (user.role === 'pimpinan' || user.role === 'pengolah') {
-      setActiveView('disposisi');
-    } else {
-      setActiveView('masuk');
-    }
-    fetchLetters(newToken);
-    initCloudSync(newToken);
-  };
+  const handleLoginSuccess = useCallback(
+    (newToken: string, user: AuthUser) => {
+      setToken(newToken);
+      setCurrentUser(user);
+      if (user.role === 'arsiparis') {
+        setActiveView('arsiparis');
+      } else if (user.role === 'pimpinan' || user.role === 'pengolah') {
+        setActiveView('disposisi');
+      } else {
+        setActiveView('masuk');
+      }
+      fetchLetters(newToken);
+      initCloudSync(newToken);
+    },
+    [fetchLetters, initCloudSync],
+  );
+
+  // Automatic session restoration when user is signed in with Google AND previously verified role password
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (fbUser) => {
+      if (fbUser && !fbUser.isAnonymous && fbUser.emailVerified) {
+        const verifiedProfile = getVerifiedRoleSession(
+          fbUser.displayName || fbUser.email || undefined,
+        );
+        if (verifiedProfile) {
+          setToken((prev) => {
+            if (prev) return prev;
+            const nextToken = `google-${fbUser.uid}`;
+            setCurrentUser(verifiedProfile);
+            if (verifiedProfile.role === 'arsiparis') {
+              setActiveView('arsiparis');
+            } else if (
+              verifiedProfile.role === 'pimpinan' ||
+              verifiedProfile.role === 'pengolah'
+            ) {
+              setActiveView('disposisi');
+            } else {
+              setActiveView('masuk');
+            }
+            initCloudSync(nextToken);
+            return nextToken;
+          });
+        }
+      }
+      setAuthChecking(false);
+    });
+    return () => unsubscribe();
+  }, [initCloudSync]);
 
   // Real-time Firestore listener when cloudReady is true
   useEffect(() => {
@@ -333,6 +366,7 @@ export default function App() {
   };
 
   const handleLogout = () => {
+    clearVerifiedRoleSession();
     setToken('');
     setCurrentUser(null);
     setLetters([]);
@@ -381,6 +415,16 @@ export default function App() {
 
     return {totalMasuk, totalKeluar, menungguDisposisi, siapDimusnahkan};
   }, [letters]);
+
+  if (authChecking) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
+        <p className="text-sm font-medium text-slate-500">
+          Menghubungkan ke workspace ArsipHub...
+        </p>
+      </div>
+    );
+  }
 
   if (!token || !currentUser) {
     return <LoginScreen onLoginSuccess={handleLoginSuccess} />;
@@ -756,44 +800,6 @@ export default function App() {
 
         {/* Main Viewport */}
         <main className="flex-1 px-6 py-7 sm:px-10 sm:py-8 max-w-[1440px] w-full mx-auto space-y-8">
-          {cloudNeedsEnable && !cloudBannerDismissed && (
-            <div className="px-5 py-4 rounded-xl border border-amber-200 bg-amber-50 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-4">
-              <div className="space-y-1 max-w-3xl">
-                <p className="font-semibold">
-                  Aktifkan Sinkronisasi Firestore Permanen (Gratis)
-                </p>
-                <p className="text-amber-800 leading-relaxed">
-                  Database Firestore sudah terpasang. Agar penyimpanan cloud aktif tanpa login Google, buka Firebase Console lalu aktifkan metode masuk <strong>Anonymous</strong> (Sign-in method → Anonymous → Enable → Save).
-                </p>
-              </div>
-              <div className="flex items-center gap-2.5 shrink-0">
-                <a
-                  href={FIREBASE_AUTH_PROVIDERS_URL}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="px-3.5 py-2 text-xs font-semibold text-white bg-amber-700 hover:bg-amber-800 rounded-lg whitespace-nowrap"
-                >
-                  Buka Pengaturan Firebase
-                </a>
-                <button
-                  type="button"
-                  onClick={() => initCloudSync(token)}
-                  className="px-3.5 py-2 text-xs font-semibold text-amber-900 bg-white border border-amber-300 rounded-lg hover:bg-amber-100 whitespace-nowrap"
-                >
-                  Coba Hubungkan Ulang
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setCloudBannerDismissed(true)}
-                  className="p-1.5 text-amber-700 hover:text-amber-950"
-                  aria-label="Tutup pemberitahuan"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-            </div>
-          )}
-
           {toast && (
             <div
               role="status"

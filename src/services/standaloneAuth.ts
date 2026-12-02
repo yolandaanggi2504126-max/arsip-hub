@@ -81,7 +81,79 @@ export const BUILTIN_ROLE_PROFILES: AuthUser[] = [
 ];
 
 export function isStandaloneToken(token: string): boolean {
-  return token.startsWith('standalone-');
+  return token.startsWith('standalone-') || token.startsWith('google-');
+}
+
+const SELECTED_ROLE_KEY = 'arsiphub_selected_role_v1';
+const VERIFIED_ROLE_SESSION_KEY = 'arsiphub_verified_role_session_v1';
+
+export function saveSelectedRoleUsername(username: string): void {
+  try {
+    localStorage.setItem(SELECTED_ROLE_KEY, normalizeRoleUsername(username));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function getSavedRoleProfile(displayNameOverride?: string | null): AuthUser {
+  let savedUsername = 'sekretaris1';
+  try {
+    const raw = localStorage.getItem(SELECTED_ROLE_KEY);
+    if (raw) {
+      savedUsername = normalizeRoleUsername(raw);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  const base =
+    BUILTIN_ROLE_PROFILES.find((p) => p.username === savedUsername) ||
+    BUILTIN_ROLE_PROFILES[0];
+  return {
+    ...base,
+    displayName: displayNameOverride?.trim() || base.displayName,
+  };
+}
+
+export function saveVerifiedRoleSession(username: string): void {
+  try {
+    localStorage.setItem(
+      VERIFIED_ROLE_SESSION_KEY,
+      JSON.stringify({
+        username: normalizeRoleUsername(username),
+        verifiedAt: Date.now(),
+      }),
+    );
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function getVerifiedRoleSession(
+  displayNameOverride?: string | null,
+): AuthUser | null {
+  try {
+    const raw = localStorage.getItem(VERIFIED_ROLE_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as {username?: string; verifiedAt?: number};
+    if (!parsed.username) return null;
+    const normalized = normalizeRoleUsername(parsed.username);
+    const base = BUILTIN_ROLE_PROFILES.find((p) => p.username === normalized);
+    if (!base) return null;
+    return {
+      ...base,
+      displayName: displayNameOverride?.trim() || base.displayName,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function clearVerifiedRoleSession(): void {
+  try {
+    localStorage.removeItem(VERIFIED_ROLE_SESSION_KEY);
+  } catch {
+    // Ignore storage errors
+  }
 }
 
 export function normalizeRoleUsername(raw: string): string {
@@ -154,6 +226,7 @@ export async function ensureDefaultRoleCredentials(): Promise<
         const custom = saved[profile.username];
         if (
           custom &&
+          custom.hasCustomPassword === true &&
           typeof custom.passwordSalt === 'string' &&
           typeof custom.passwordHash === 'string' &&
           custom.passwordSalt.length >= 16 &&
@@ -163,7 +236,7 @@ export async function ensureDefaultRoleCredentials(): Promise<
             ...profile,
             passwordSalt: custom.passwordSalt,
             passwordHash: custom.passwordHash,
-            hasCustomPassword: Boolean(custom.hasCustomPassword),
+            hasCustomPassword: true,
           };
         }
       }
@@ -194,12 +267,24 @@ export async function verifyRolePassword(
   record: StandaloneCredentialRecord,
   inputPassword: string,
 ): Promise<boolean> {
-  const exactHash = await hashWithSalt(inputPassword, record.passwordSalt);
-  if (exactHash === record.passwordHash) return true;
-  const trimmed = inputPassword.trim();
-  if (trimmed !== inputPassword) {
-    const trimmedHash = await hashWithSalt(trimmed, record.passwordSalt);
-    if (trimmedHash === record.passwordHash) return true;
+  const candidates = [inputPassword, inputPassword.trim()];
+
+  if (!record.hasCustomPassword) {
+    const compact = inputPassword
+      .trim()
+      .toLowerCase()
+      .replace(/\s+/g, '')
+      .replace('sekretaris', 'sekertaris')
+      .replace('pengelolah', 'pengolah');
+    if (compact.startsWith('123') && compact.length > 3) {
+      candidates.push(`123 ${compact.slice(3)}`);
+    }
+  }
+
+  for (const cand of candidates) {
+    if (!cand) continue;
+    const hash = await hashWithSalt(cand, record.passwordSalt);
+    if (hash === record.passwordHash) return true;
   }
   return false;
 }
